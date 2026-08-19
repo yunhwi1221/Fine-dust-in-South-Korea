@@ -1,6 +1,5 @@
 import { findSido } from "@/data/sido";
 import { latestDataTime, summarize, toStations, type RawStation } from "@/lib/airQuality";
-import { mockItems } from "@/lib/mockAirQuality";
 import type { AirQualityErrorBody, AirQualityErrorKind, AirQualityResult } from "@/lib/types";
 
 /**
@@ -15,7 +14,19 @@ import type { AirQualityErrorBody, AirQualityErrorKind, AirQualityResult } from 
 const ENDPOINT =
   "https://apis.data.go.kr/B552584/ArpltnInforInqireSvc/getCtprvnRltmMesureDnsty";
 
-const TIMEOUT_MS = 8_000;
+/*
+ * 에어코리아 게이트웨이는 응답이 둘 중 하나로 갈린다 (같은 시/도로 6회 측정):
+ *   - 게이트웨이 캐시 히트 -> 0.13~0.16초 성공
+ *   - 캐시 미스 -> 자기 백엔드를 못 붙잡고 약 11초 뒤 504 SERVICETIMEOUT_ERROR
+ * 중간이 없다. 그래서 오래 기다리는 건 성공률을 전혀 올리지 못하고, 짧게 끊어
+ * 여러 번 두드리는 쪽이 압도적으로 유리하다.
+ *
+ * 실제 성공 응답이 1.1초를 넘은 적이 없어 2.5초로 끊는다.
+ * 최악의 경우 2.5×3 + 0.3×2 = 약 8.1초로 사용자 대기 시간도 묶인다.
+ */
+const ATTEMPT_TIMEOUT_MS = 2_500;
+const MAX_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 300;
 
 /**
  * PRD 7장: 개발계정 한도가 500건/일 수준이다.
@@ -60,29 +71,6 @@ export async function GET(
     return errorResponse("not_found", "알 수 없는 지역입니다.");
   }
 
-  /*
-   * 목업 모드 (개발 전용). 공공데이터포털 활용신청이 게이트웨이에 반영되기 전까지
-   * 화면을 만들고 눌러볼 수 있게 한다.
-   * NODE_ENV까지 함께 보는 이유: 운영에 이 플래그가 실려 들어가도 가짜 수치가
-   * 사용자에게 나가지 않게 하기 위해서다.
-   */
-  if (process.env.AIRKOREA_USE_MOCK === "1" && process.env.NODE_ENV !== "production") {
-    const stations = toStations(mockItems(sido));
-    console.warn("[air-quality] 목업 데이터로 응답 (AIRKOREA_USE_MOCK=1)", {
-      sido: sido.code,
-      stationCount: stations.length,
-    });
-    return Response.json({
-      sidoCode: sido.code,
-      sidoLabel: sido.label,
-      dataTime: latestDataTime(stations),
-      pm10: summarize(stations, "pm10"),
-      pm25: summarize(stations, "pm25"),
-      stations,
-      fetchedAt: new Date().toISOString(),
-    } satisfies AirQualityResult);
-  }
-
   const serviceKey = process.env.AIRKOREA_SERVICE_KEY;
   if (!serviceKey) {
     console.error("[air-quality] AIRKOREA_SERVICE_KEY 미설정");
@@ -106,41 +94,71 @@ export async function GET(
   const startedAt = Date.now();
   const logContext = { sido: sido.code, endpoint: ENDPOINT };
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-      headers: { Accept: "application/json" },
-      // Next 16은 캐싱이 opt-in이라 force-cache를 명시해야 revalidate가 적용된다
-      cache: "force-cache",
-      next: { revalidate: REVALIDATE_SECONDS },
-    });
-  } catch (error) {
-    const isTimeout =
-      error instanceof Error &&
-      (error.name === "TimeoutError" || error.name === "AbortError");
+  let response: Response | null = null;
+  let rawBody = "";
+  let lastFailure: "timeout" | "network" | null = null;
 
-    // 사용자 응답에는 상세를 담지 않고 서버 로그에만 남긴다
-    console.error("[air-quality] fetch 실패", {
-      ...logContext,
-      kind: isTimeout ? "timeout" : "network",
-      elapsedMs: Date.now() - startedAt,
-      error: error instanceof Error ? error.message : String(error),
-    });
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    if (attempt > 1) {
+      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+    }
 
-    return isTimeout
-      ? errorResponse("timeout", "대기질 정보를 가져오는 데 너무 오래 걸렸습니다.")
-      : errorResponse("network", "대기질 서버에 연결하지 못했습니다.");
+    try {
+      response = await fetch(url, {
+        signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
+        headers: { Accept: "application/json" },
+        // Next 16은 캐싱이 opt-in이라 force-cache를 명시해야 revalidate가 적용된다
+        cache: "force-cache",
+        next: { revalidate: REVALIDATE_SECONDS },
+      });
+    } catch (error) {
+      const isTimeout =
+        error instanceof Error &&
+        (error.name === "TimeoutError" || error.name === "AbortError");
+      lastFailure = isTimeout ? "timeout" : "network";
+      response = null;
+
+      // 사용자 응답에는 상세를 담지 않고 서버 로그에만 남긴다
+      console.error("[air-quality] fetch 실패", {
+        ...logContext,
+        attempt,
+        kind: lastFailure,
+        elapsedMs: Date.now() - startedAt,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
+
+    /*
+     * 에어코리아는 키 오류나 트래픽 초과를 HTTP 200 + XML 에러 문서로 내려주기도 하고,
+     * 403/504 + JSON으로 내려주기도 한다. 어느 쪽이든 본문에 원인이 들어 있으므로
+     * 상태 코드로 갈라지기 전에 본문을 먼저 확보한다.
+     */
+    rawBody = await response.text();
+
+    // 게이트웨이가 자기 백엔드를 못 붙잡은 경우도 다시 시도할 가치가 있다
+    if (!response.ok && /SERVICETIMEOUT_ERROR/.test(rawBody)) {
+      lastFailure = "timeout";
+      console.error("[air-quality] upstream 연결 실패", {
+        ...logContext,
+        attempt,
+        status: response.status,
+        elapsedMs: Date.now() - startedAt,
+      });
+      response = null;
+      continue;
+    }
+
+    break;
   }
 
   const elapsedMs = Date.now() - startedAt;
 
-  /*
-   * 에어코리아는 키 오류나 트래픽 초과를 HTTP 200 + XML 에러 문서로 내려주기도 하고,
-   * 403 + JSON으로 내려주기도 한다. 어느 쪽이든 본문에 원인이 들어 있으므로
-   * 상태 코드로 갈라지기 전에 본문을 먼저 확보한다.
-   */
-  const rawBody = await response.text();
+  if (!response) {
+    return lastFailure === "timeout"
+      ? errorResponse("timeout", "대기질 정보를 가져오는 데 너무 오래 걸렸습니다.")
+      : errorResponse("network", "대기질 서버에 연결하지 못했습니다.");
+  }
 
   if (!response.ok) {
     /*
