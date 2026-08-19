@@ -111,22 +111,41 @@ export async function GET(
 
   const elapsedMs = Date.now() - startedAt;
 
+  /*
+   * 에어코리아는 키 오류나 트래픽 초과를 HTTP 200 + XML 에러 문서로 내려주기도 하고,
+   * 403 + JSON으로 내려주기도 한다. 어느 쪽이든 본문에 원인이 들어 있으므로
+   * 상태 코드로 갈라지기 전에 본문을 먼저 확보한다.
+   */
+  const rawBody = await response.text();
+
   if (!response.ok) {
+    /*
+     * 키가 게이트웨이에 등록되지 않은 상태(활용신청 미승인/반영 대기)는
+     * 사용자가 다시 눌러도 결과가 같다. upstream(일시 장애)으로 분류하면
+     * 쓸모없는 "다시 시도" 버튼을 주게 되므로 config로 갈라낸다.
+     */
+    const isKeyProblem =
+      /SERVICE_KEY_IS_NOT_REGISTERED|SERVICE_ACCESS_DENIED|LIMITED_NUMBER_OF_SERVICE_REQUESTS/.test(
+        rawBody,
+      ) || response.status === 401;
+
     console.error("[air-quality] upstream 오류 응답", {
       ...logContext,
       status: response.status,
       statusText: response.statusText,
       elapsedMs,
+      kind: isKeyProblem ? "config" : "upstream",
+      bodyPreview: rawBody.slice(0, 300),
     });
-    return errorResponse("upstream", "대기질 서버가 일시적으로 응답하지 못했습니다.");
+
+    return isKeyProblem
+      ? errorResponse(
+          "config",
+          "서버의 API 키가 아직 사용할 수 없는 상태입니다.",
+        )
+      : errorResponse("upstream", "대기질 서버가 일시적으로 응답하지 못했습니다.");
   }
 
-  /*
-   * 에어코리아는 키 오류나 트래픽 초과를 HTTP 200 + XML 에러 문서로 내려준다.
-   * response.ok만 믿고 json()을 부르면 여기서 정체불명의 파싱 오류로 터지므로
-   * 본문을 먼저 텍스트로 받아 원인을 로그에 남긴다.
-   */
-  const rawBody = await response.text();
   let payload: AirKoreaResponse;
   try {
     payload = JSON.parse(rawBody) as AirKoreaResponse;
