@@ -1,0 +1,70 @@
+@import "tailwindcss";
+
+@theme {
+  /* PRD 반응형 절: 375 / 768 / 1440. Tailwind 기본 sm/md/lg도 그대로 쓸 수 있다 */
+  --breakpoint-mobile: 375px;
+  --breakpoint-tablet: 768px;
+  --breakpoint-desktop: 1440px;
+
+  /* 표면 */
+  --color-ink-900: #0b1220;
+  --color-ink-800: #141c2e;
+  --color-ink-700: #1e2942;
+  --color-ink-600: #2c3a58;
+
+  /* 텍스트 (모두 --color-ink-800 대비 6:1 이상) */
+  --color-fg: #f8fafc;
+  --color-fg-muted: #c9d3e4;
+  --color-fg-subtle: #8fa0bd;
+
+  /* 등급 색 — lib/grade.ts의 GRADE_COLOR와 값이 같아야 한다 */
+  --color-grade-good: #3987e5;
+  --color-grade-moderate: #0ca30c;
+  --color-grade-bad: #ec835a;
+  --color-grade-veryBad: #d03b3b;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  min-height: 100%;
+}
+
+body {
+  background: var(--color-ink-900);
+  color: var(--color-fg);
+  font-family: var(--font-noto-sans-kr), system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 키보드 사용자에게만 포커스 링을 보여준다 (지도 path에도 동일 적용) */
+:focus-visible {
+  outline: 2px solid var(--color-fg);
+  outline-offset: 2px;
+}
+
+/* 로딩 스켈레톤 */
+@keyframes aq-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.8;
+  }
+}
+
+.aq-skeleton {
+  background: var(--color-ink-700);
+  border-radius: 0.5rem;
+  animation: aq-pulse 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aq-skeleton {
+    animation: none;
+  }
+}
