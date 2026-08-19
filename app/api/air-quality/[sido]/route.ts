@@ -1,5 +1,6 @@
 import { findSido } from "@/data/sido";
 import { latestDataTime, summarize, toStations, type RawStation } from "@/lib/airQuality";
+import { mockItems } from "@/lib/mockAirQuality";
 import type { AirQualityErrorBody, AirQualityErrorKind, AirQualityResult } from "@/lib/types";
 
 /**
@@ -57,6 +58,29 @@ export async function GET(
 
   if (!sido) {
     return errorResponse("not_found", "알 수 없는 지역입니다.");
+  }
+
+  /*
+   * 목업 모드 (개발 전용). 공공데이터포털 활용신청이 게이트웨이에 반영되기 전까지
+   * 화면을 만들고 눌러볼 수 있게 한다.
+   * NODE_ENV까지 함께 보는 이유: 운영에 이 플래그가 실려 들어가도 가짜 수치가
+   * 사용자에게 나가지 않게 하기 위해서다.
+   */
+  if (process.env.AIRKOREA_USE_MOCK === "1" && process.env.NODE_ENV !== "production") {
+    const stations = toStations(mockItems(sido));
+    console.warn("[air-quality] 목업 데이터로 응답 (AIRKOREA_USE_MOCK=1)", {
+      sido: sido.code,
+      stationCount: stations.length,
+    });
+    return Response.json({
+      sidoCode: sido.code,
+      sidoLabel: sido.label,
+      dataTime: latestDataTime(stations),
+      pm10: summarize(stations, "pm10"),
+      pm25: summarize(stations, "pm25"),
+      stations,
+      fetchedAt: new Date().toISOString(),
+    } satisfies AirQualityResult);
   }
 
   const serviceKey = process.env.AIRKOREA_SERVICE_KEY;
